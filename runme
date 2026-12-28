@@ -1,0 +1,94 @@
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+ZIP_URL="https://github.com/TheCodersNook/airos/raw/main/airscreen-os-firstboot-installer.zip"
+WORK="/var/tmp/airscreen-runme"
+LOG="/var/log/airscreen-runme.log"
+
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Run with: sudo bash runme"
+    exit 1
+fi
+
+mkdir -p /var/log
+exec > >(tee -a "$LOG") 2>&1
+
+trap 'rc=$?; echo "RUNME FAILED: exit $rc. Command: $BASH_COMMAND. Log: $LOG"; exit "$rc"' ERR
+
+if [[ -f /var/lib/airscreen/installed ]]; then
+    echo "AirScreen is already installed."
+    exit 0
+fi
+
+source /etc/os-release
+ARCH="$(dpkg --print-architecture)"
+
+echo "Detected: ${PRETTY_NAME:-unknown}"
+echo "Architecture: $ARCH"
+
+if [[ "$ARCH" != "arm64" ]]; then
+    echo "ERROR: Requires 64-bit ARM."
+    exit 1
+fi
+
+if [[ "$ID" != "debian" && "$ID" != "raspbian" ]]; then
+    echo "ERROR: Unsupported OS: $ID"
+    exit 1
+fi
+
+echo "Installing download tools..."
+apt-get update
+apt-get install -y curl unzip ca-certificates python3
+
+rm -rf "$WORK"
+mkdir -p "$WORK/unpacked"
+
+echo "Downloading AirScreen ZIP..."
+curl -fL --retry 4 "$ZIP_URL" -o "$WORK/airscreen.zip"
+
+echo "Extracting..."
+unzip -q "$WORK/airscreen.zip" -d "$WORK/unpacked"
+
+REPO="$WORK/unpacked/airscreen-os-main"
+
+if [[ ! -f "$REPO/install/install-airscreen.sh" ]]; then
+    echo "ERROR: Missing install-airscreen.sh in ZIP."
+    exit 1
+fi
+
+for item in src/airscreen src/hid-bridge src/btagent third_party/uxplay/uxplay-1.74-026f9ba.tar.xz; do
+    if [[ ! -e "$REPO/$item" ]]; then
+        echo "ERROR: Missing required file: $item"
+        exit 1
+    fi
+done
+
+echo "Fixing Debian Trixie compatibility..."
+
+python3 - "$REPO/install/install-airscreen.sh" <<'PY'
+from pathlib import Path
+import sys
+
+p = Path(sys.argv[1])
+s = p.read_text()
+
+old = '[[ "$ID" == "raspbian" || "${ID_LIKE:-}" == *debian* ]] || {'
+new = '[[ "$ID" == "raspbian" || "$ID" == "debian" || "${ID_LIKE:-}" == *debian* ]] || {'
+
+if old in s:
+    s = s.replace(old, new, 1)
+elif new not in s:
+    raise SystemExit("Could not find the OS detection check.")
+
+p.write_text(s)
+PY
+
+echo "Starting AirScreen installation..."
+bash "$REPO/install/install-airscreen.sh"
+
+echo
+echo "=================================="
+echo "AIRSCREEN INSTALLATION COMPLETE"
+echo "=================================="
+echo "Run: sudo reboot"
