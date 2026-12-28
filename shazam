@@ -1,5 +1,5 @@
+
 #!/usr/bin/env bash
-# AirScreen one-command installer for Raspberry Pi OS Lite 64-bit (Debian Trixie).
 set -Eeuo pipefail
 
 ZIP_URL="https://github.com/TheCodersNook/airos/raw/main/airscreen-os-firstboot-installer.zip"
@@ -7,73 +7,51 @@ LOG="/var/log/airscreen-shazam.log"
 WORK="/var/tmp/airscreen-shazam"
 
 if [[ "$EUID" -ne 0 ]]; then
-  echo "Please run with sudo: sudo bash shazam"
-  exit 1
+    echo "Run with sudo: sudo bash shazam"
+    exit 1
 fi
 
 mkdir -p /var/log
 exec > >(tee -a "$LOG") 2>&1
-trap 'rc=$?; echo "SHAAZAM failed (exit $rc) near line ${BASH_LINENO[0]}. Log: $LOG"; exit "$rc"' ERR
 
-if [[ -f /var/lib/airscreen/installed ]]; then
-  echo "AirScreen is already marked installed. Exiting."
-  exit 0
-fi
+trap 'rc=$?; echo "SHAZAM failed with exit $rc. Log: $LOG"; exit "$rc"' ERR
 
-# Raspberry Pi OS 64-bit reports ID=debian in /etc/os-release.
-# /etc/rpi-issue is the Raspberry Pi OS marker; accept Debian Trixie too
-# when running on a Raspberry Pi with its official Pi kernel/device tree.
 source /etc/os-release
 ARCH="$(dpkg --print-architecture)"
-MODEL="$(tr -d '\0' </proc/device-tree/model 2>/dev/null || true)"
-PI_MARKER="$(test -f /etc/rpi-issue && echo yes || echo no)"
 
 if [[ "$ARCH" != "arm64" ]]; then
-  echo "ERROR: AirScreen installer needs 64-bit ARM (arm64). Detected: $ARCH"
-  exit 1
+    echo "ERROR: Requires 64-bit ARM. Detected: $ARCH"
+    exit 1
 fi
 
-if [[ "${ID:-}" != "debian" && "${ID:-}" != "raspbian" ]]; then
-  echo "ERROR: Expected Debian/Raspberry Pi OS. Detected ID=${ID:-unknown}"
-  exit 1
+if [[ "$ID" != "debian" && "$ID" != "raspbian" ]]; then
+    echo "ERROR: Expected Debian or Raspberry Pi OS. Detected: $ID"
+    exit 1
 fi
 
-if [[ "${VERSION_CODENAME:-}" != "trixie" && "${VERSION_CODENAME:-}" != "bookworm" && "${ID:-}" != "raspbian" ]]; then
-  echo "WARNING: This is Debian-family ${VERSION_CODENAME:-unknown}; continuing on arm64."
-fi
+echo "Detected: $PRETTY_NAME ($ARCH)"
+echo "Preparing download tools..."
 
-if [[ "$PI_MARKER" != "yes" && "$MODEL" != *"Raspberry Pi"* ]]; then
-  echo "WARNING: Raspberry Pi OS marker/device model not found. Continuing because this is Debian arm64."
-fi
-
-echo "Detected: ${PRETTY_NAME:-Debian-family OS}, architecture $ARCH"
-echo "Installing download tools..."
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y curl unzip ca-certificates
+apt-get install -y curl unzip ca-certificates
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
-echo "Downloading AirScreen installer ZIP from TheCodersNook/airos..."
-curl -fL --retry 4 --retry-delay 3 --connect-timeout 30 "$ZIP_URL" -o "$WORK/installer.zip"
+
+echo "Downloading AirScreen installer ZIP..."
+curl -fL --retry 4 "$ZIP_URL" -o "$WORK/installer.zip"
+
 unzip -q "$WORK/installer.zip" -d "$WORK"
 
 REPO="$WORK/airscreen-os-main"
-if [[ ! -d "$REPO" ]]; then
-  echo "ERROR: ZIP did not contain expected folder airscreen-os-main."
-  exit 1
+
+if [[ ! -f "$REPO/install/install-airscreen.sh" ]]; then
+    echo "ERROR: Installer script missing from ZIP."
+    exit 1
 fi
 
-# The repo currently contains image-build scripts, not a ready-to-run
-# on-device install script. Stop safely rather than pretending installation worked.
-if [[ ! -x "$REPO/install/install-airscreen.sh" ]]; then
-  echo "ERROR: The GitHub ZIP does not contain install/install-airscreen.sh."
-  echo "It currently has build/build.sh for creating a custom OS image, not an on-device installer."
-  echo "OS detection is now compatible with Raspberry Pi OS Trixie arm64; the ZIP's missing installer is the next blocker."
-  exit 2
-fi
-
+echo "Starting AirScreen installation..."
 bash "$REPO/install/install-airscreen.sh"
-mkdir -p /var/lib/airscreen
-touch /var/lib/airscreen/installed
-rm -rf "$WORK"
-echo "AirScreen installation completed. Reboot with: sudo reboot"
+
+echo "Installation finished!"
+echo "Reboot with: sudo reboot"
