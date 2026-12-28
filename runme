@@ -1,95 +1,113 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# AirScreen one-shot installer for Raspberry Pi OS Lite 64-bit / Debian Trixie.
+# Downloads the project's published installer ZIP, applies verified installer
+# fixes locally, then runs the project's own installation procedure.
+
 ZIP_URL="https://raw.githubusercontent.com/TheCodersNook/airos/main/airscreen-os-firstboot-installer.zip"
 WORK="/var/tmp/airscreen-runme"
-LOG="/var/log/airscreen-install.log"
+LOG="/var/log/airscreen-runme.log"
+JOBS="${AIRSCREEN_JOBS:-1}"
 
-if [[ "$EUID" -ne 0 ]]; then
-    echo "Run: sudo bash runme"
-    exit 1
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Run with: sudo bash runme"
+  exit 1
 fi
 
 mkdir -p /var/log
 exec > >(tee -a "$LOG") 2>&1
+trap 'rc=$?; echo; echo "RUNME FAILED (exit $rc) near line $LINENO. Log: $LOG"; exit "$rc"' ERR
 
-trap 'rc=$?; echo "FAILED near line $LINENO (exit $rc). Log: $LOG"; exit "$rc"' ERR
+printf '\n=== AIRSCREEN INSTALLER ===\n'
 
-echo "=== AIRSCREEN INSTALLER ==="
+if [[ -f /var/lib/airscreen/installed ]]; then
+  echo "AirScreen is already installed. Use: sudo bash runme --repair"
+  [[ "${1:-}" == "--repair" ]] || exit 0
+fi
 
+if [[ ! -r /etc/os-release ]]; then
+  echo "Cannot identify this operating system."
+  exit 1
+fi
 . /etc/os-release
+ARCH="$(dpkg --print-architecture)"
+echo "OS: ${PRETTY_NAME:-unknown}"
+echo "Architecture: $ARCH"
 
-if [[ "$(dpkg --print-architecture)" != "arm64" ]]; then
-    echo "ERROR: This requires a 64-bit operating system."
-    exit 1
+if [[ "$ARCH" != "arm64" ]]; then
+  echo "ERROR: Use a 64-bit ARM operating system (arm64)."
+  exit 1
+fi
+if [[ "$ID" != "debian" && "$ID" != "raspbian" && " ${ID_LIKE:-} " != *" debian "* && "${ID_LIKE:-}" != *debian* ]]; then
+  echo "ERROR: This installer supports Raspberry Pi OS / Debian. Detected ID=$ID ID_LIKE=${ID_LIKE:-unset}"
+  exit 1
 fi
 
-if [[ "$ID" != "debian" && "$ID" != "raspbian" && "${ID_LIKE:-}" != *debian* ]]; then
-    echo "ERROR: Unsupported operating system: $ID"
-    exit 1
-fi
+MODEL="$(tr -d '\0' </proc/device-tree/model 2>/dev/null || true)"
+echo "Device: ${MODEL:-unknown}"
 
-echo "Installing download tools..."
+printf '\n[1/4] Installing download prerequisites...\n'
 apt-get update
-apt-get install -y curl unzip ca-certificates python3
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+  ca-certificates curl unzip
 
-echo "Downloading the actual AirScreen installer ZIP..."
+printf '\n[2/4] Downloading and validating the published installer ZIP...\n'
 rm -rf "$WORK"
 mkdir -p "$WORK/unpacked"
-
-curl -fL --retry 4 --retry-delay 3 \
-    "$ZIP_URL" -o "$WORK/installer.zip"
-
-echo "Extracting installer..."
-unzip -q "$WORK/installer.zip" -d "$WORK/unpacked"
-
+curl --fail --location --retry 4 --retry-delay 3 --connect-timeout 30 \
+  "$ZIP_URL" -o "$WORK/airscreen-installer.zip"
+unzip -q "$WORK/airscreen-installer.zip" -d "$WORK/unpacked"
 REPO="$WORK/unpacked/airscreen-os-main"
 
-if [[ ! -f "$REPO/install/install-airscreen.sh" ]]; then
-    echo "ERROR: Installer script is missing from the downloaded ZIP."
-    echo "The ZIP may not be uploaded to the GitHub main branch."
+for required in \
+  install/install-airscreen.sh \
+  third_party/uxplay/uxplay-1.74-026f9ba.tar.xz \
+  third_party/uxplay/uxplay-1.74-026f9ba.tar.xz.sha256 \
+  build/patches/0001-airscreen-session-events.patch \
+  src/airscreen/config.py src/hid-bridge/Makefile src/btagent/Makefile \
+  overlay/usr/bin/airscreen overlay/etc/systemd/system/airscreen-airplay.service
+ do
+  if [[ ! -e "$REPO/$required" ]]; then
+    echo "ERROR: ZIP is missing required project file: $required"
     exit 1
-fi
-
-echo "Checking required project files..."
-
-for item in \
-    third_party/uxplay/uxplay-1.74-026f9ba.tar.xz \
-    build/patches/0001-airscreen-session-events.patch \
-    src/airscreen \
-    src/hid-bridge \
-    src/btagent \
-    overlay/etc/systemd/system
-do
-    if [[ ! -e "$REPO/$item" ]]; then
-        echo "ERROR: Missing required file: $item"
-        exit 1
-    fi
+  fi
 done
 
-echo "Fixing Debian Trixie compatibility..."
+# Verify the bundled UxPlay source before compiling it.
+EXPECTED="$(awk 'NR==1 {print $1}' "$REPO/third_party/uxplay/uxplay-1.74-026f9ba.tar.xz.sha256")"
+ACTUAL="$(sha256sum "$REPO/third_party/uxplay/uxplay-1.74-026f9ba.tar.xz" | awk '{print $1}')"
+if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+  echo "ERROR: Bundled UxPlay archive failed its SHA-256 check."
+  exit 1
+fi
 
-python3 - "$REPO/install/install-airscreen.sh" <<'PY'
-from pathlib import Path
-import sys
+printf '\n[3/4] Applying verified Debian Trixie and Pi 3 installer fixes...\n'
+INSTALL_SCRIPT="$REPO/install/install-airscreen.sh"
+# Debian Trixie reports ID=debian; the original check omitted that case.
+sed -i 's/\[\[ "\$ID" == "raspbian" ||/[[ "\$ID" == "debian" || "\$ID" == "raspbian" ||/' "$INSTALL_SCRIPT"
+# Remove a redundant find/install line whose destination incorrectly embeds
+# the absolute source path. The following cp -a performs the real copy.
+sed -i '/^find "\$REPO\/src\/airscreen" -type f -name /d' "$INSTALL_SCRIPT"
+# Build one job at a time by default to avoid exhausting Pi 3 memory.
+sed -i "s/-j\"\$(nproc)\"/-j\"$JOBS\"/g" "$INSTALL_SCRIPT"
 
-p = Path(sys.argv[1])
-s = p.read_text()
+# Confirm the patch really applies to the exact included UxPlay archive before
+# allowing the project's installer to compile anything.
+PATCH_TEST="$WORK/patch-test"
+mkdir -p "$PATCH_TEST"
+tar -xf "$REPO/third_party/uxplay/uxplay-1.74-026f9ba.tar.xz" -C "$PATCH_TEST"
+patch --dry-run -d "$PATCH_TEST" -p1 < "$REPO/build/patches/0001-airscreen-session-events.patch"
 
-old = '[[ "$ID" == "raspbian" || "${ID_LIKE:-}" == *debian* ]] || {'
-new = '[[ "$ID" == "debian" || "$ID" == "raspbian" || "${ID_LIKE:-}" == *debian* ]] || {'
-
-if old in s:
-    s = s.replace(old, new, 1)
-elif new not in s:
-    raise SystemExit("Could not find OS compatibility check.")
-
-p.write_text(s)
-PY
-
-echo "Starting AirScreen installation..."
-bash "$REPO/install/install-airscreen.sh"
+printf '\n[4/4] Running the corrected installer...\n'
+if [[ "${1:-}" == "--repair" ]]; then
+  bash "$REPO/install/install-airscreen.sh" --repair
+else
+  bash "$REPO/install/install-airscreen.sh"
+fi
 
 echo
-echo "=== AIRSCREEN INSTALLATION COMPLETE ==="
-echo "Run: sudo reboot"
+echo "=== AIRSCREEN INSTALLATION FINISHED ==="
+echo "Reboot with: sudo reboot"
+echo "Installer log: /var/log/airscreen-install.log"
+echo "Runme log: $LOG"
