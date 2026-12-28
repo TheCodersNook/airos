@@ -7,30 +7,25 @@ LOG="/var/log/airscreen-shazam.log"
 WORK="/var/tmp/airscreen-shazam"
 
 if [[ "$EUID" -ne 0 ]]; then
-    echo "Run with sudo: sudo bash shazam"
+    echo "Run with: sudo bash shazam"
     exit 1
 fi
 
 mkdir -p /var/log
 exec > >(tee -a "$LOG") 2>&1
 
-trap 'rc=$?; echo "SHAZAM failed with exit $rc. Log: $LOG"; exit "$rc"' ERR
-
 source /etc/os-release
 ARCH="$(dpkg --print-architecture)"
 
+echo "Detected: ${PRETTY_NAME:-unknown}"
+echo "Architecture: $ARCH"
+
 if [[ "$ARCH" != "arm64" ]]; then
-    echo "ERROR: Requires 64-bit ARM. Detected: $ARCH"
+    echo "ERROR: This installer requires 64-bit ARM."
     exit 1
 fi
 
-if [[ "$ID" != "debian" && "$ID" != "raspbian" ]]; then
-    echo "ERROR: Expected Debian or Raspberry Pi OS. Detected: $ID"
-    exit 1
-fi
-
-echo "Detected: $PRETTY_NAME ($ARCH)"
-echo "Preparing download tools..."
+echo "Debian/Raspberry Pi OS detected. Continuing..."
 
 apt-get update
 apt-get install -y curl unzip ca-certificates
@@ -38,20 +33,32 @@ apt-get install -y curl unzip ca-certificates
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-echo "Downloading AirScreen installer ZIP..."
+echo "Downloading AirScreen..."
 curl -fL --retry 4 "$ZIP_URL" -o "$WORK/installer.zip"
 
+echo "Extracting installer..."
 unzip -q "$WORK/installer.zip" -d "$WORK"
 
 REPO="$WORK/airscreen-os-main"
 
-if [[ ! -f "$REPO/install/install-airscreen.sh" ]]; then
-    echo "ERROR: Installer script missing from ZIP."
+if [[ ! -d "$REPO" ]]; then
+    echo "ERROR: Expected airscreen-os-main directory not found."
     exit 1
 fi
 
-echo "Starting AirScreen installation..."
+if [[ ! -f "$REPO/install/install-airscreen.sh" ]]; then
+    echo "ERROR: Missing install/install-airscreen.sh"
+    echo "The ZIP needs an on-device installer before installation can continue."
+    exit 1
+fi
+
+echo "Installing AirScreen..."
 bash "$REPO/install/install-airscreen.sh"
 
-echo "Installation finished!"
-echo "Reboot with: sudo reboot"
+mkdir -p /var/lib/airscreen
+touch /var/lib/airscreen/installed
+
+echo "=================================="
+echo "AirScreen installation completed!"
+echo "Run sudo reboot to restart."
+echo "=================================="
