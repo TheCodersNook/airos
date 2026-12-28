@@ -1,81 +1,57 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# AirScreen OS — single-command installer for Raspberry Pi OS Lite 64-bit
-REPO_URL="https://codeload.github.com/TheCodersNook/airos/zip/refs/heads/main"
+ZIP_URL="https://raw.githubusercontent.com/TheCodersNook/airos/main/airscreen-os-firstboot-installer.zip"
 WORK="/var/tmp/airscreen-runme"
 LOG="/var/log/airscreen-install.log"
-JOBS="${AIRSCREEN_JOBS:-1}"
 
 if [[ "$EUID" -ne 0 ]]; then
-    echo "Run this script with sudo: sudo bash runme"
+    echo "Run: sudo bash runme"
     exit 1
 fi
 
 mkdir -p /var/log
 exec > >(tee -a "$LOG") 2>&1
-trap 'rc=$?; echo; echo "INSTALL FAILED (exit $rc) near line $LINENO."; echo "Log: $LOG"; exit "$rc"' ERR
 
-echo "========================================"
-echo "        AIRSCREEN OS INSTALLER"
-echo "========================================"
+trap 'rc=$?; echo "FAILED near line $LINENO (exit $rc). Log: $LOG"; exit "$rc"' ERR
 
-if [[ -f /var/lib/airscreen/installed ]]; then
-    echo "AirScreen is already installed."
-    echo "To reinstall, remove /var/lib/airscreen/installed first."
-    exit 0
-fi
-
-if [[ ! -f /etc/os-release ]]; then
-    echo "Cannot identify operating system."
-    exit 1
-fi
+echo "=== AIRSCREEN INSTALLER ==="
 
 . /etc/os-release
-ARCH="$(dpkg --print-architecture)"
 
-echo "Operating system: ${PRETTY_NAME:-unknown}"
-echo "Architecture: $ARCH"
-
-if [[ "$ARCH" != "arm64" ]]; then
-    echo "ERROR: You need Raspberry Pi OS Lite 64-bit."
+if [[ "$(dpkg --print-architecture)" != "arm64" ]]; then
+    echo "ERROR: This requires a 64-bit operating system."
     exit 1
 fi
 
 if [[ "$ID" != "debian" && "$ID" != "raspbian" && "${ID_LIKE:-}" != *debian* ]]; then
-    echo "ERROR: This installer requires Raspberry Pi OS or Debian."
+    echo "ERROR: Unsupported operating system: $ID"
     exit 1
 fi
 
-MODEL="$(tr -d '\0' </proc/device-tree/model 2>/dev/null || true)"
-echo "Device: ${MODEL:-Unknown}"
+echo "Installing download tools..."
+apt-get update
+apt-get install -y curl unzip ca-certificates python3
 
-if [[ -n "$MODEL" && "$MODEL" != *"Raspberry Pi 3 Model B"* && "$MODEL" != *"Raspberry Pi 3 Model B Plus"* ]]; then
-    echo "WARNING: This project is designed for Raspberry Pi 3 Model B/B+."
-    echo "Continuing, but other models are not officially supported."
-fi
-
-echo
-echo "[1/8] Downloading AirScreen source..."
-
+echo "Downloading the actual AirScreen installer ZIP..."
 rm -rf "$WORK"
 mkdir -p "$WORK/unpacked"
 
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    curl unzip ca-certificates xz-utils
-
 curl -fL --retry 4 --retry-delay 3 \
-    "$REPO_URL" -o "$WORK/source.zip"
+    "$ZIP_URL" -o "$WORK/installer.zip"
 
-unzip -q "$WORK/source.zip" -d "$WORK/unpacked"
+echo "Extracting installer..."
+unzip -q "$WORK/installer.zip" -d "$WORK/unpacked"
 
-REPO="$(find "$WORK/unpacked" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+REPO="$WORK/unpacked/airscreen-os-main"
 
-if [[ -z "$REPO" || ! -f "$REPO/install/install-airscreen.sh" ]]; then
-    echo "ERROR: The downloaded repository is missing the installer files."
+if [[ ! -f "$REPO/install/install-airscreen.sh" ]]; then
+    echo "ERROR: Installer script is missing from the downloaded ZIP."
+    echo "The ZIP may not be uploaded to the GitHub main branch."
     exit 1
 fi
+
+echo "Checking required project files..."
 
 for item in \
     third_party/uxplay/uxplay-1.74-026f9ba.tar.xz \
@@ -86,205 +62,34 @@ for item in \
     overlay/etc/systemd/system
 do
     if [[ ! -e "$REPO/$item" ]]; then
-        echo "ERROR: Missing repository file: $item"
+        echo "ERROR: Missing required file: $item"
         exit 1
     fi
 done
 
-echo "Source downloaded successfully."
+echo "Fixing Debian Trixie compatibility..."
 
-echo
-echo "[2/8] Installing system and build dependencies..."
-
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    dbus \
-    ca-certificates \
-    curl \
-    xz-utils \
-    python3 \
-    python3-venv \
-    python3-pip \
-    build-essential \
-    cmake \
-    make \
-    gcc \
-    g++ \
-    pkg-config \
-    patch \
-    libssl-dev \
-    libplist-dev \
-    libavahi-compat-libdnssd-dev \
-    libgstreamer1.0-dev \
-    libgstreamer-plugins-base1.0-dev \
-    libglib2.0-dev \
-    libbluetooth-dev \
-    libdbus-1-dev \
-    gstreamer1.0-plugins-base \
-    gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-bad \
-    gstreamer1.0-alsa \
-    gstreamer1.0-libav \
-    gstreamer1.0-tools \
-    libdrm-tests \
-    avahi-daemon \
-    bluez \
-    bluetooth \
-    network-manager \
-    rfkill \
-    alsa-utils
-
-echo
-echo "[3/8] Building UxPlay..."
-
-UX_ARCHIVE="$REPO/third_party/uxplay/uxplay-1.74-026f9ba.tar.xz"
-EXPECTED_HASH="d0c9bebd03b588ebc0b248c9d8e3d3d5b331e190f85648d2b45d870972f69e1d"
-
-ACTUAL_HASH="$(sha256sum "$UX_ARCHIVE" | awk '{print $1}')"
-if [[ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]]; then
-    echo "ERROR: UxPlay archive checksum does not match."
-    exit 1
-fi
-
-BUILD="$WORK/build"
-mkdir -p "$BUILD/uxplay"
-
-tar -xf "$UX_ARCHIVE" -C "$BUILD/uxplay"
-
-UXDIR="$BUILD/uxplay"
-
-echo "Checking UxPlay patch..."
-patch --dry-run -d "$UXDIR" -p1 \
-    < "$REPO/build/patches/0001-airscreen-session-events.patch"
-
-patch -d "$UXDIR" -p1 \
-    < "$REPO/build/patches/0001-airscreen-session-events.patch"
-
-cmake -S "$UXDIR" -B "$UXDIR/build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DNO_X11_DEPS=ON \
-    -DUSE_DNS_SD=1 \
-    -DCMAKE_INSTALL_PREFIX=/usr
-
-cmake --build "$UXDIR/build" -j"$JOBS"
-cmake --install "$UXDIR/build"
-
-echo
-echo "[4/8] Building Bluetooth keyboard and mouse bridge..."
-
-make -C "$REPO/src/hid-bridge" -j"$JOBS"
-make -C "$REPO/src/hid-bridge" check
-make -C "$REPO/src/hid-bridge" install PREFIX=/usr
-
-echo
-echo "[5/8] Building Bluetooth pairing agent..."
-
-make -C "$REPO/src/btagent" -j"$JOBS"
-make -C "$REPO/src/btagent" check
-make -C "$REPO/src/btagent" install PREFIX=/usr
-
-echo
-echo "[6/8] Installing AirScreen application and configuration..."
-
-mkdir -p \
-    /usr/lib/airscreen \
-    /usr/share/doc/airscreen \
-    /etc/airscreen \
-    /run/airscreen \
-    /var/lib/airscreen/state \
-    /var/lib/airscreen/logs \
-    /etc/NetworkManager/system-connections
-
-cp -a "$REPO/src/airscreen" /usr/lib/airscreen/
-
-install -D -m 0755 \
-    "$REPO/overlay/usr/bin/airscreen" \
-    /usr/bin/airscreen
-
-cp -a "$REPO/overlay/etc/." /etc/
-
-install -m 0644 \
-    "$REPO"/docs/*.md \
-    "$REPO/README.md" \
-    "$REPO/NOTICE" \
-    "$REPO/THIRD_PARTY.md" \
-    /usr/share/doc/airscreen/
-
-chmod 0700 /etc/NetworkManager/system-connections
-
-chmod 0644 \
-    /etc/NetworkManager/conf.d/airscreen.conf \
-    /etc/systemd/system/bluetooth.service.d/airscreen.conf \
-    /etc/systemd/journald.conf.d/airscreen.conf \
-    /etc/ssh/sshd_config.d/00-airscreen.conf \
-    /etc/tmpfiles.d/airscreen.conf \
-    /etc/airscreen-release
-
-python3 - <<'PY'
+python3 - "$REPO/install/install-airscreen.sh" <<'PY'
+from pathlib import Path
 import sys
-sys.path.insert(0, "/usr/lib/airscreen")
-from airscreen import config
-config.save_config(config.DEFAULT_CONFIG)
-print("AirScreen configuration created.")
+
+p = Path(sys.argv[1])
+s = p.read_text()
+
+old = '[[ "$ID" == "raspbian" || "${ID_LIKE:-}" == *debian* ]] || {'
+new = '[[ "$ID" == "debian" || "$ID" == "raspbian" || "${ID_LIKE:-}" == *debian* ]] || {'
+
+if old in s:
+    s = s.replace(old, new, 1)
+elif new not in s:
+    raise SystemExit("Could not find OS compatibility check.")
+
+p.write_text(s)
 PY
 
-chmod 0644 /etc/airscreen/config.json
+echo "Starting AirScreen installation..."
+bash "$REPO/install/install-airscreen.sh"
 
 echo
-echo "[7/8] Configuring system services..."
-
-systemctl daemon-reload
-
-systemctl enable avahi-daemon.service
-systemctl enable bluetooth.service
-systemctl enable NetworkManager.service
-
-systemctl enable \
-    airscreen-system.service \
-    airscreen-displayd.service \
-    airscreen-btagent.service \
-    airscreen-bridged.service \
-    airscreen-airplay.service \
-    airscreen-console.service \
-    airscreen-bootguard.timer
-
-systemctl disable airscreen-provision.service airscreen-bootguard.service \
-    >/dev/null 2>&1 || true
-
-# Keep standard OS services. Do not disable SSH, D-Bus,
-# NetworkManager, getty, or wpa_supplicant.
-
-systemctl start dbus.service
-
-echo
-echo "[8/8] Verifying installation..."
-
-python3 -m compileall -q /usr/lib/airscreen
-
-/usr/bin/airscreen --version
-/usr/bin/uxplay -h >/dev/null 2>&1
-/usr/libexec/airscreen/airscreen-hid --help >/dev/null 2>&1
-test -x /usr/libexec/airscreen/airscreen-btagent
-
-systemctl is-enabled bluetooth.service
-systemctl is-enabled NetworkManager.service
-
-mkdir -p /var/lib/airscreen
-
-printf 'installed=%s\nrepo=%s\n' \
-    "$(date -Is)" \
-    "TheCodersNook/airos" \
-    > /var/lib/airscreen/installed
-
-chmod 0644 /var/lib/airscreen/installed
-
-rm -rf "$WORK"
-
-echo
-echo "========================================"
-echo "       AIRSCREEN INSTALL COMPLETE"
-echo "========================================"
-echo
-echo "Reboot your Raspberry Pi:"
-echo "    sudo reboot"
-echo
-echo "Installation log: $LOG"
+echo "=== AIRSCREEN INSTALLATION COMPLETE ==="
+echo "Run: sudo reboot"
