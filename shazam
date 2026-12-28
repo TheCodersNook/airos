@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# One-command AirScreen installer for Raspberry Pi OS Lite 64-bit.
+# Publish this file at the repository root as https://raw.githubusercontent.com/TheCodersNook/airos/main/shazam
+set -Eeuo pipefail
+
+ZIP_URL="https://github.com/TheCodersNook/airos/raw/main/airscreen-os-firstboot-installer.zip"
+LOG="/var/log/airscreen-shazam.log"
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Run this installer with sudo, e.g. curl .../shazam | sudo bash"
+  exit 1
+fi
+
+exec > >(tee -a "$LOG") 2>&1
+trap 'echo "SHAAZAM install failed at line $LINENO. Log: $LOG"' ERR
+
+if [[ -f /var/lib/airscreen/installed ]]; then
+  echo "AirScreen appears to be installed already. Use the installer ZIP's install/install-airscreen.sh --repair to repair it."
+  exit 0
+fi
+
+. /etc/os-release
+if [[ "$(dpkg --print-architecture)" != "arm64" ]]; then
+  echo "ERROR: This requires Raspberry Pi OS Lite 64-bit (arm64)."
+  exit 1
+fi
+
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y curl unzip ca-certificates
+WORK="/var/tmp/airscreen-shazam"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+echo "Downloading AirScreen installer from TheCodersNook/airos..."
+curl -fL --retry 4 --retry-delay 3 --connect-timeout 30 "$ZIP_URL" -o "$WORK/installer.zip"
+unzip -q "$WORK/installer.zip" -d "$WORK"
+REPO="$WORK/airscreen-os-main"
+if [[ ! -x "$REPO/install/install-airscreen.sh" ]]; then
+  echo "ERROR: Downloaded ZIP doesn't contain the expected AirScreen installer files."
+  exit 1
+fi
+
+echo "Installing AirScreen and building required components. This can take a while on a Pi 3..."
+bash "$REPO/install/install-airscreen.sh"
+rm -rf "$WORK"
+echo "AirScreen install completed. Its systemd services are enabled for startup."
+echo "Reboot now with: sudo reboot"
+echo "Log: $LOG"
